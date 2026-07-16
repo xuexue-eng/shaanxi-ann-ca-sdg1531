@@ -1,0 +1,2378 @@
+
+
+
+import os
+import csv
+import gc
+import warnings
+from pathlib import Path
+import numpy as np
+
+from osgeo import gdal
+
+from sklearn.preprocessing import MinMaxScaler, LabelEncoder
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, cohen_kappa_score, confusion_matrix
+from sklearn.neural_network import MLPClassifier
+from scipy.ndimage import distance_transform_edt
+
+warnings.filterwarnings("ignore", category=UserWarning)
+gdal.UseExceptions()
+
+
+# ============================================================
+# 0. Paper-version parameters (Table 2)
+# ============================================================
+
+SEED = 42
+np.random.seed(SEED)
+
+# ------------------------------------------------------------
+# 土地利用类别
+# ------------------------------------------------------------
+
+LULC_CLASS_NAMES = {
+    1: "Cropland",
+    2: "Forest",
+    3: "Shrub",
+    4: "Grassland",
+    5: "Water",
+    6: "Snow/Ice",
+    7: "Barren",
+    8: "Impervious"
+}
+
+LULC_CLASS_NAMES_CN = {
+    1: "农田",
+    2: "森林",
+    3: "灌木",
+    4: "草原",
+    5: "水域",
+    6: "冰雪",
+    7: "裸地",
+    8: "建筑"
+}
+
+OFFICIAL_LULC_CLASSES = [1, 2, 3, 4, 5, 6, 7, 8]
+
+# 0 = 背景/NoData；6 = Snow/Ice，陕西样本极少或没有，不参与建模
+INVALID_LULC_VALUES = [0, 6]
+
+EVAL_LULC_CLASSES = [
+    c for c in OFFICIAL_LULC_CLASSES
+    if c not in INVALID_LULC_VALUES
+]
+
+MINORITY_COUNT_THRESHOLD = 10000
+
+# ------------------------------------------------------------
+# 邻域参数
+# ------------------------------------------------------------
+
+KERNEL_STATIC = 11
+KERNEL_CA = 3
+
+R_STATIC = (KERNEL_STATIC - 1) // 2
+R_CA = (KERNEL_CA - 1) // 2
+
+# Transition potential = ALPHA * ANN probability + BETA * dynamic CA neighborhood density
+ALPHA = 0.70
+BETA = 0.30
+
+# ------------------------------------------------------------
+# ANN 参数
+# ------------------------------------------------------------
+
+TEST_SIZE = 0.30
+MLP_HIDDEN = (64, 128)
+MLP_MAX_ITER = 150
+MLP_BATCH = 512
+MLP_LR = 1e-3
+MLP_PATIENCE = 20
+
+# Chunked probability prediction limits peak memory use
+PREDICT_BATCH_SIZE = 100000
+
+# Chunked label prediction is used for random and spatial hold-out validation.
+PREDICT_LABEL_BATCH_SIZE = 50000
+
+# ------------------------------------------------------------
+# 类别不平衡训练抽样参数
+# ------------------------------------------------------------
+
+USE_BALANCED_TRAINING_SAMPLE = True
+
+BALANCE_MIN_PER_CLASS = 50000
+BALANCE_MAX_PER_CLASS = 120000
+
+# ------------------------------------------------------------
+# Spatial block hold-out validation parameters
+# 100 pixels × 30 m = 3 km blocks.
+# ------------------------------------------------------------
+
+RUN_SPATIAL_HOLDOUT_2023 = True
+SPATIAL_BLOCK_SIZE = 100
+SPATIAL_TEST_FRACTION = 0.20
+
+# ------------------------------------------------------------
+# Historical-trend quantity constraints
+# ------------------------------------------------------------
+# 2023 demand is extrapolated from the 2003-2013 class-count trend.
+TREND_STRENGTH_2023 = 1.0
+
+# 1.0 表示完全延续 2013—2023 的类别数量变化趋势；
+# 0.5 表示变化趋势减半；
+# 0.0 表示 2033 各类数量保持 2023 不变。
+TREND_STRENGTH_2033 = 1.0
+
+# 30 m 像元面积
+PIXEL_SIZE_M = 30.0
+PIXEL_AREA_HA = PIXEL_SIZE_M * PIXEL_SIZE_M / 10000.0
+
+# Internal consistency checks for the fixed manuscript configuration.
+if KERNEL_STATIC % 2 == 0 or KERNEL_CA % 2 == 0:
+    raise ValueError("Neighborhood window sizes must be odd integers.")
+if not np.isclose(ALPHA + BETA, 1.0):
+    raise ValueError("ANN and CA weights must sum to 1.0.")
+
+# ------------------------------------------------------------
+# Portable repository paths
+# ------------------------------------------------------------
+
+PROJECT_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("ANN_CA_DATA_DIR", PROJECT_DIR / "data"))
+OUT_DIR = Path(os.environ.get("ANN_CA_OUTPUT_DIR", PROJECT_DIR / "outputs"))
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Land-use rasters
+file_land2003 = str(DATA_DIR / "landuse" / "clcd_2003.tif")
+file_land2013 = str(DATA_DIR / "landuse" / "clcd_2013.tif")
+file_land2023 = str(DATA_DIR / "landuse" / "clcd_2023.tif")
+
+# Driving factors used for 2003-2013 training and 2023 simulation
+FACTOR_TIFS_2013_RAW = {
+    "NDVI": str(DATA_DIR / "drivers" / "2013" / "ndvi.tif"),
+    "NDBI": str(DATA_DIR / "drivers" / "2013" / "ndbi.tif"),
+    "POP": str(DATA_DIR / "drivers" / "2013" / "population_density.tif"),
+    "SLOPE": str(DATA_DIR / "drivers" / "2013" / "slope.tif"),
+    "DIST_ROAD": str(DATA_DIR / "drivers" / "2013" / "distance_to_road.tif"),
+    "NIGHTLIGHT": str(DATA_DIR / "drivers" / "2013" / "nightlight.tif"),
+    "PRECIPITATION": str(DATA_DIR / "drivers" / "2013" / "annual_precipitation.tif"),
+    "TEMPERATURE": str(DATA_DIR / "drivers" / "2013" / "annual_mean_temperature.tif"),
+}
+
+# Driving factors used for 2013-2023 training and 2033 simulation
+FACTOR_TIFS_2023_RAW = {
+    "NDVI": str(DATA_DIR / "drivers" / "2023" / "ndvi.tif"),
+    "NDBI": str(DATA_DIR / "drivers" / "2023" / "ndbi.tif"),
+    "POP": str(DATA_DIR / "drivers" / "2023" / "population_density.tif"),
+    "SLOPE": str(DATA_DIR / "drivers" / "2023" / "slope.tif"),
+    "DIST_ROAD": str(DATA_DIR / "drivers" / "2023" / "distance_to_road.tif"),
+    "NIGHTLIGHT": str(DATA_DIR / "drivers" / "2023" / "nightlight.tif"),
+    "PRECIPITATION": str(DATA_DIR / "drivers" / "2023" / "annual_precipitation.tif"),
+    "TEMPERATURE": str(DATA_DIR / "drivers" / "2023" / "annual_mean_temperature.tif"),
+}
+
+# Automatic alignment of driving factors
+AUTO_ALIGN_FACTORS = True
+ALIGN_NODATA = -9999.0
+
+ALIGNED_2013_DIR = os.path.join(str(OUT_DIR), "aligned_factors_2013")
+ALIGNED_2023_TRAIN_DIR = os.path.join(str(OUT_DIR), "aligned_factors_2023_for_train")
+ALIGNED_2023_PRED_DIR = os.path.join(str(OUT_DIR), "aligned_factors_2023_for_pred")
+
+os.makedirs(ALIGNED_2013_DIR, exist_ok=True)
+os.makedirs(ALIGNED_2023_TRAIN_DIR, exist_ok=True)
+os.makedirs(ALIGNED_2023_PRED_DIR, exist_ok=True)
+
+# 2023 输出
+OUT_TIF_2023 = os.path.join(str(OUT_DIR), "CA_ANN_pred_2023_train2003_2013.tif")
+OUT_CM_2023_CSV = os.path.join(str(OUT_DIR), "confusion_matrix_2023_train2003_2013.csv")
+OUT_REPORT_2023_CSV = os.path.join(str(OUT_DIR), "classification_metrics_2023_train2003_2013.csv")
+OUT_CLASS_STATS_2023_CSV = os.path.join(str(OUT_DIR), "class_sample_statistics_2023.csv")
+OUT_BALANCE_2023_CSV = os.path.join(str(OUT_DIR), "balanced_training_sample_statistics_2023.csv")
+OUT_TARGET_2023_CSV = os.path.join(str(OUT_DIR), "target_counts_2023_by_2003_2013_trend.csv")
+OUT_AREA_CHECK_2023_CSV = os.path.join(str(OUT_DIR), "prediction_extent_check_2023.csv")
+
+# 2023 spatial block hold-out validation outputs
+OUT_SPATIAL_HOLDOUT_CSV = os.path.join(str(OUT_DIR), "spatial_holdout_validation.csv")
+OUT_SPATIAL_HOLDOUT_CM_CSV = os.path.join(str(OUT_DIR), "spatial_holdout_confusion_matrix.csv")
+OUT_SPATIAL_HOLDOUT_BALANCE_CSV = os.path.join(str(OUT_DIR), "spatial_holdout_balanced_training_sample_statistics.csv")
+
+# 2033 输出
+OUT_TIF_2033 = os.path.join(str(OUT_DIR), "CA_ANN_pred_2033_train2013_2023.tif")
+OUT_TARGET_2033_CSV = os.path.join(str(OUT_DIR), "target_counts_2033_by_2013_2023_trend.csv")
+OUT_PRED_2033_STATS_CSV = os.path.join(str(OUT_DIR), "prediction_class_statistics_2033.csv")
+OUT_HOLDOUT_2033_CSV = os.path.join(str(OUT_DIR), "ann_random_holdout_2013_2023_for_2033.csv")
+OUT_HOLDOUT_2033_CM_CSV = os.path.join(str(OUT_DIR), "ann_random_holdout_cm_2013_2023_for_2033.csv")
+OUT_BALANCE_2033_CSV = os.path.join(str(OUT_DIR), "balanced_training_sample_statistics_2033.csv")
+OUT_AREA_CHECK_2033_CSV = os.path.join(str(OUT_DIR), "prediction_extent_check_2033.csv")
+
+# 参数表
+OUT_PARAM_CSV = os.path.join(str(OUT_DIR), "ann_ca_parameters_2023_2033.csv")
+
+
+# ============================================================
+# 1. 基础函数
+# ============================================================
+
+def read_raster(path):
+    ds = gdal.Open(path)
+    if ds is None:
+        raise FileNotFoundError("无法打开文件: {}".format(path))
+    arr = ds.ReadAsArray()
+    nodata = ds.GetRasterBand(1).GetNoDataValue()
+    return ds, arr, nodata
+
+
+def save_as_gtiff(template_ds, array2d, out_path, nodata=None, dtype=gdal.GDT_Int16):
+    driver = gdal.GetDriverByName("GTiff")
+    h, w = array2d.shape
+
+    out_ds = driver.Create(
+        out_path,
+        w,
+        h,
+        1,
+        dtype,
+        options=["COMPRESS=LZW", "BIGTIFF=YES"]
+    )
+
+    out_ds.SetGeoTransform(template_ds.GetGeoTransform())
+    out_ds.SetProjection(template_ds.GetProjection())
+
+    band = out_ds.GetRasterBand(1)
+    band.WriteArray(array2d)
+
+    if nodata is not None:
+        band.SetNoDataValue(float(nodata))
+
+    band.FlushCache()
+    out_ds.FlushCache()
+    out_ds = None
+
+    print("已保存: {}".format(out_path))
+
+
+def make_valid_mask(arr, nodata):
+    valid = np.isfinite(arr)
+    valid &= np.abs(arr) < 1e20
+
+    if nodata is not None:
+        valid &= ~np.isclose(arr, nodata)
+
+    for v in INVALID_LULC_VALUES:
+        valid &= (arr != v)
+
+    return valid
+
+
+def fill_nodata(arr, nodata):
+    a = arr.astype(np.float32).copy()
+
+    invalid = ~np.isfinite(a)
+    invalid |= np.abs(a) > 1e20
+
+    if nodata is not None:
+        invalid |= np.isclose(a, nodata)
+
+    if np.all(invalid):
+        a[:] = 0.0
+    else:
+        mean_val = np.nanmean(a[~invalid])
+        a[invalid] = mean_val
+
+    return a
+
+
+def check_alignment(ref_ds, other_ds, name="raster"):
+    gt1 = ref_ds.GetGeoTransform()
+    gt2 = other_ds.GetGeoTransform()
+
+    prj1 = ref_ds.GetProjection()
+    prj2 = other_ds.GetProjection()
+
+    size_ok = (
+        ref_ds.RasterXSize == other_ds.RasterXSize
+        and ref_ds.RasterYSize == other_ds.RasterYSize
+    )
+    gt_ok = all(abs(a - b) < 1e-8 for a, b in zip(gt1, gt2))
+    prj_ok = (prj1 == prj2)
+
+    if not (size_ok and gt_ok and prj_ok):
+        print("")
+        print("========== 对齐检查失败 ==========")
+        print("数据名称: {}".format(name))
+        print("参考大小: 行 {}, 列 {}".format(ref_ds.RasterYSize, ref_ds.RasterXSize))
+        print("当前大小: 行 {}, 列 {}".format(other_ds.RasterYSize, other_ds.RasterXSize))
+        print("参考 GeoTransform: {}".format(gt1))
+        print("当前 GeoTransform: {}".format(gt2))
+        print("参考 Projection 前100字符: {}".format(prj1[:100]))
+        print("当前 Projection 前100字符: {}".format(prj2[:100]))
+        raise ValueError("{} 与参考栅格未严格对齐。".format(name))
+
+
+def is_aligned(ref_ds, other_ds):
+    try:
+        check_alignment(ref_ds, other_ds, "check")
+        return True
+    except Exception:
+        return False
+
+
+def get_dataset_bounds(ds):
+    gt = ds.GetGeoTransform()
+    w = ds.RasterXSize
+    h = ds.RasterYSize
+
+    x0 = gt[0]
+    y0 = gt[3]
+    x1 = gt[0] + w * gt[1] + h * gt[2]
+    y1 = gt[3] + w * gt[4] + h * gt[5]
+
+    minx = min(x0, x1)
+    maxx = max(x0, x1)
+    miny = min(y0, y1)
+    maxy = max(y0, y1)
+
+    return minx, miny, maxx, maxy
+
+
+def align_raster_to_template(src_path, template_path, out_path, resample_alg=gdal.GRA_Bilinear, dst_nodata=-9999.0):
+    if not os.path.exists(src_path):
+        raise FileNotFoundError("输入栅格不存在: {}".format(src_path))
+
+    if not os.path.exists(template_path):
+        raise FileNotFoundError("模板栅格不存在: {}".format(template_path))
+
+    template_ds = gdal.Open(template_path)
+    src_ds = gdal.Open(src_path)
+
+    if template_ds is None:
+        raise FileNotFoundError("无法打开模板栅格: {}".format(template_path))
+
+    if src_ds is None:
+        raise FileNotFoundError("无法打开输入栅格: {}".format(src_path))
+
+    if is_aligned(template_ds, src_ds):
+        template_ds = None
+        src_ds = None
+        return src_path
+
+    template_proj = template_ds.GetProjection()
+    template_bounds = get_dataset_bounds(template_ds)
+    template_w = template_ds.RasterXSize
+    template_h = template_ds.RasterYSize
+
+    src_nodata = src_ds.GetRasterBand(1).GetNoDataValue()
+
+    warp_kwargs = {
+        "format": "GTiff",
+        "dstSRS": template_proj,
+        "outputBounds": template_bounds,
+        "width": template_w,
+        "height": template_h,
+        "resampleAlg": resample_alg,
+        "dstNodata": dst_nodata,
+        "outputType": gdal.GDT_Float32,
+        "creationOptions": ["COMPRESS=LZW", "BIGTIFF=YES"]
+    }
+
+    if src_nodata is not None:
+        warp_kwargs["srcNodata"] = src_nodata
+
+    print("")
+    print("正在对齐驱动因子")
+    print("输入: {}".format(src_path))
+    print("模板: {}".format(template_path))
+    print("输出: {}".format(out_path))
+
+    gdal.Warp(
+        destNameOrDestDS=out_path,
+        srcDSOrSrcDSTab=src_path,
+        options=gdal.WarpOptions(**warp_kwargs)
+    )
+
+    template_ds = None
+    src_ds = None
+
+    return out_path
+
+
+def prepare_factor_dict(raw_dict, template_path, aligned_dir, tag):
+    aligned_dict = {}
+
+    for name, path in raw_dict.items():
+        if not os.path.exists(path):
+            raise FileNotFoundError(
+                "驱动因子不存在：{}\n请检查 {} 的 {} 路径。".format(path, tag, name)
+            )
+
+        out_path = os.path.join(aligned_dir, "{}_{}_align.tif".format(name, tag))
+
+        if AUTO_ALIGN_FACTORS:
+            aligned_path = align_raster_to_template(
+                src_path=path,
+                template_path=template_path,
+                out_path=out_path,
+                resample_alg=gdal.GRA_Bilinear,
+                dst_nodata=ALIGN_NODATA
+            )
+            aligned_dict[name] = aligned_path
+        else:
+            aligned_dict[name] = path
+
+    return aligned_dict
+
+
+def box_sum2d(a, rad):
+    a = a.astype(np.float32)
+
+    if rad <= 0:
+        return a.copy()
+
+    h, w = a.shape
+    ap = np.pad(a, ((rad, rad), (rad, rad)), mode="edge")
+
+    s = np.cumsum(np.cumsum(ap, axis=0), axis=1)
+    s = np.pad(s, ((1, 0), (1, 0)), mode="constant", constant_values=0)
+
+    k = 2 * rad + 1
+
+    out = (
+        s[k:k + h, k:k + w]
+        - s[0:h, k:k + w]
+        - s[k:k + h, 0:w]
+        + s[0:h, 0:w]
+    )
+
+    return out
+
+
+def box_mean2d(a, rad):
+    if rad <= 0:
+        return a.astype(np.float32).copy()
+
+    return box_sum2d(a, rad) / float((2 * rad + 1) ** 2)
+
+
+def get_valid_classes(*arrays):
+    vals = []
+
+    for arr in arrays:
+        a = arr[np.isfinite(arr)]
+        a = a[np.abs(a) < 1e20]
+
+        for v in INVALID_LULC_VALUES:
+            a = a[a != v]
+
+        vals.extend(np.unique(a.astype(int)).tolist())
+
+    classes = sorted(list(set(vals)))
+    return np.array(classes, dtype=int)
+
+
+def count_lulc_classes(arr, nodata=None, official_classes=None, exclude_background=True):
+    if official_classes is None:
+        official_classes = OFFICIAL_LULC_CLASSES
+
+    valid = np.isfinite(arr)
+    valid &= np.abs(arr) < 1e20
+
+    if nodata is not None:
+        valid &= ~np.isclose(arr, nodata)
+
+    if exclude_background:
+        valid &= (arr != 0)
+
+    out = {}
+
+    for c in official_classes:
+        out[int(c)] = int(np.sum((arr == c) & valid))
+
+    return out
+
+
+def make_landuse_domain_mask(arr, nodata=None):
+    """Return the valid land-use domain mask (classes 1-8 only)."""
+    valid = np.isfinite(arr)
+    valid &= np.abs(arr) < 1e20
+
+    if nodata is not None:
+        valid &= ~np.isclose(arr, nodata)
+
+    valid &= np.isin(arr.astype(np.int32), OFFICIAL_LULC_CLASSES)
+    return valid
+
+
+def complete_prediction_extent(
+    pred_full,
+    domain_full,
+    pred_nodata,
+    domain_nodata,
+    out_csv,
+    stage_name
+):
+    """
+    Complete only cells omitted by neighborhood-border cropping.
+
+    The completion is based on the nearest valid simulated class. No observed
+    future class label is copied into the prediction. The supplied domain raster
+    is used only to define the valid spatial extent:
+      - 2013 land use defines the 2023 simulation domain;
+      - 2023 land use defines the 2033 simulation domain.
+    """
+    fixed = pred_full.astype(np.int32, copy=True)
+    fill_nodata = int(pred_nodata) if pred_nodata is not None else 0
+
+    domain_mask = make_landuse_domain_mask(domain_full, domain_nodata)
+    pred_mask_before = make_landuse_domain_mask(fixed, pred_nodata)
+
+    missing_mask = domain_mask & (~pred_mask_before)
+    extra_mask = pred_mask_before & (~domain_mask)
+
+    if np.any(extra_mask):
+        fixed[extra_mask] = fill_nodata
+        pred_mask_before = make_landuse_domain_mask(fixed, pred_nodata)
+        missing_mask = domain_mask & (~pred_mask_before)
+
+    if np.any(missing_mask):
+        if not np.any(pred_mask_before):
+            raise ValueError(
+                "{} contains no valid simulated cells for border completion.".format(stage_name)
+            )
+
+        # distance_transform_edt returns indices of the nearest zero-valued cell.
+        # Here, zero-valued cells in ~pred_mask_before are valid simulated cells.
+        nearest_indices = distance_transform_edt(
+            ~pred_mask_before,
+            return_distances=False,
+            return_indices=True
+        )
+        nearest_values = fixed[tuple(nearest_indices[:, missing_mask])]
+        fixed[missing_mask] = nearest_values.astype(np.int32, copy=False)
+
+    pred_mask_after = make_landuse_domain_mask(fixed, pred_nodata)
+
+    domain_pixels = int(np.sum(domain_mask))
+    before_pixels = int(np.sum(pred_mask_before))
+    after_pixels = int(np.sum(pred_mask_after))
+    missing_pixels = int(np.sum(missing_mask))
+    extra_pixels = int(np.sum(extra_mask))
+
+    if after_pixels != domain_pixels:
+        raise ValueError(
+            "{} extent completion failed: domain pixels = {}, completed pixels = {}.".format(
+                stage_name, domain_pixels, after_pixels
+            )
+        )
+
+    with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Item", "Value"])
+        writer.writerow(["Stage", stage_name])
+        writer.writerow(["Completion method", "Nearest valid simulated class"])
+        writer.writerow(["Observed future classes used for completion", False])
+        writer.writerow(["Pixel area ha", PIXEL_AREA_HA])
+        writer.writerow(["Domain valid pixels", domain_pixels])
+        writer.writerow(["Prediction valid pixels before completion", before_pixels])
+        writer.writerow(["Missing domain pixels completed", missing_pixels])
+        writer.writerow(["Extra pixels removed outside domain", extra_pixels])
+        writer.writerow(["Prediction valid pixels after completion", after_pixels])
+        writer.writerow(["Domain area km2", domain_pixels * PIXEL_AREA_HA / 100.0])
+        writer.writerow(["Prediction area before completion km2", before_pixels * PIXEL_AREA_HA / 100.0])
+        writer.writerow(["Prediction area after completion km2", after_pixels * PIXEL_AREA_HA / 100.0])
+        writer.writerow(["Area difference after completion km2", (after_pixels - domain_pixels) * PIXEL_AREA_HA / 100.0])
+
+        writer.writerow([])
+        writer.writerow([
+            "Class", "ClassName", "ClassName_CN",
+            "Pred_before_count", "Pred_after_count",
+            "Pred_before_area_km2", "Pred_after_area_km2"
+        ])
+        for c in OFFICIAL_LULC_CLASSES:
+            before_n = int(np.sum((pred_full == c) & make_landuse_domain_mask(pred_full, pred_nodata)))
+            after_n = int(np.sum((fixed == c) & pred_mask_after))
+            writer.writerow([
+                int(c),
+                LULC_CLASS_NAMES.get(int(c), ""),
+                LULC_CLASS_NAMES_CN.get(int(c), ""),
+                before_n,
+                after_n,
+                before_n * PIXEL_AREA_HA / 100.0,
+                after_n * PIXEL_AREA_HA / 100.0
+            ])
+
+    print("")
+    print("{} extent completion finished.".format(stage_name))
+    print("Domain area = {:.4f} km²".format(domain_pixels * PIXEL_AREA_HA / 100.0))
+    print("Completed border pixels = {} ({:.4f} km²)".format(
+        missing_pixels, missing_pixels * PIXEL_AREA_HA / 100.0
+    ))
+    print("Observed future land-use classes were not used for border completion.")
+    print("Extent check saved to: {}".format(out_csv))
+
+    return fixed
+
+def safe_train_test_split(X, y, test_size, random_state):
+    vals, counts = np.unique(y, return_counts=True)
+
+    if len(vals) < 2:
+        raise ValueError("训练样本中少于 2 个类别，无法训练 ANN。")
+
+    if np.min(counts) < 2:
+        print("")
+        print("警告：存在样本数少于 2 的类别，随机划分时取消 stratify。")
+        print(dict(zip(vals.tolist(), counts.tolist())))
+        stratify_y = None
+    else:
+        stratify_y = y
+
+    return train_test_split(
+        X,
+        y,
+        test_size=test_size,
+        random_state=random_state,
+        stratify=stratify_y
+    )
+
+
+def make_balanced_sample_indices(y, seed=42, min_per_class=5000, max_per_class=120000):
+    rng = np.random.default_rng(seed)
+    y = np.asarray(y)
+
+    all_indices = []
+    balance_info = []
+
+    classes = np.unique(y)
+
+    for c in classes:
+        idx = np.where(y == c)[0]
+        n = len(idx)
+
+        if n == 0:
+            continue
+
+        if n < min_per_class:
+            sampled = rng.choice(idx, size=min_per_class, replace=True)
+            method = "oversample_with_replacement"
+            used_n = min_per_class
+        elif n > max_per_class:
+            sampled = rng.choice(idx, size=max_per_class, replace=False)
+            method = "downsample_without_replacement"
+            used_n = max_per_class
+        else:
+            sampled = idx
+            method = "use_all"
+            used_n = n
+
+        all_indices.append(sampled)
+
+        balance_info.append({
+            "Class": int(c),
+            "ClassName": LULC_CLASS_NAMES.get(int(c), ""),
+            "ClassName_CN": LULC_CLASS_NAMES_CN.get(int(c), ""),
+            "OriginalCount": int(n),
+            "UsedCount": int(used_n),
+            "Method": method
+        })
+
+    all_indices = np.concatenate(all_indices)
+    rng.shuffle(all_indices)
+
+    return all_indices, balance_info
+
+
+def predict_proba_in_chunks(model, scaler, X, n_output_classes, batch_size=100000):
+    n = X.shape[0]
+    proba_all = np.zeros((n, n_output_classes), dtype=np.float32)
+
+    print("分批预测概率：总样本数 = {}, batch_size = {}".format(n, batch_size))
+
+    for start in range(0, n, batch_size):
+        end = min(start + batch_size, n)
+
+        X_batch = X[start:end].astype(np.float32, copy=False)
+        X_batch_scaled = scaler.transform(X_batch).astype(np.float32, copy=False)
+
+        proba_batch = model.predict_proba(X_batch_scaled)
+
+        for j, enc_cls in enumerate(model.classes_):
+            proba_all[start:end, int(enc_cls)] = proba_batch[:, j].astype(np.float32, copy=False)
+
+        if (start // batch_size) % 10 == 0 or end == n:
+            print("  已完成: {}/{} ({:.2f}%)".format(end, n, end * 100.0 / n))
+
+        del X_batch_scaled, proba_batch
+        gc.collect()
+
+    return proba_all
+
+
+def predict_labels_in_chunks(model, scaler, label_encoder, X, batch_size=50000, indices=None):
+    """
+    分批预测类别标签，避免 sklearn MLPClassifier.predict 一次性生成巨大隐藏层矩阵。
+
+    参数说明：
+    1）indices=None：直接对 X 的全部行分批预测；
+    2）indices 不为空：只对 X[indices] 对应的行分批预测，避免提前复制一个巨大的测试集矩阵。
+    """
+    if indices is None:
+        n = int(X.shape[0])
+    else:
+        indices = np.asarray(indices, dtype=np.int64)
+        n = int(len(indices))
+
+    pred_labels = np.empty(n, dtype=np.int32)
+
+    print("分批预测类别：总样本数 = {}, batch_size = {}".format(n, batch_size))
+
+    for start in range(0, n, batch_size):
+        end = min(start + batch_size, n)
+
+        if indices is None:
+            X_batch = X[start:end].astype(np.float32, copy=False)
+        else:
+            X_batch = X[indices[start:end]].astype(np.float32, copy=False)
+
+        X_batch_scaled = scaler.transform(X_batch).astype(np.float32, copy=False)
+        pred_enc_batch = model.predict(X_batch_scaled)
+        pred_label_batch = label_encoder.inverse_transform(pred_enc_batch)
+
+        pred_labels[start:end] = pred_label_batch.astype(np.int32, copy=False)
+
+        if (start // batch_size) % 10 == 0 or end == n:
+            print("  已完成: {}/{} ({:.2f}%)".format(end, n, end * 100.0 / n))
+
+        del X_batch_scaled, pred_enc_batch, pred_label_batch
+        gc.collect()
+
+    return pred_labels
+
+
+# ============================================================
+# 2. 特征构建、CA 邻域、数量分配
+# ============================================================
+
+def build_transition_feature_matrix(
+    factor_tifs,
+    initial_lulc,
+    valid_initial,
+    mask_2d,
+    r0,
+    r1,
+    c0,
+    c1,
+    rad_static,
+    ref_ds,
+    input_land_classes
+):
+    feats = []
+    feature_names = []
+
+    for name, path in factor_tifs.items():
+        ds, arr, nodata = read_raster(path)
+        check_alignment(ref_ds, ds, name)
+
+        arr = fill_nodata(arr, nodata)
+
+        raw_win = arr[r0:r1, c0:c1]
+        feats.append(raw_win[mask_2d].reshape(-1, 1))
+        feature_names.append(name)
+
+        nei_mean = box_mean2d(arr, rad_static)
+        nei_win = nei_mean[r0:r1, c0:c1]
+        feats.append(nei_win[mask_2d].reshape(-1, 1))
+        feature_names.append("{}_nei_mean".format(name))
+
+        ds = None
+        del arr, raw_win, nei_mean, nei_win
+        gc.collect()
+
+    land_win = initial_lulc[r0:r1, c0:c1].astype(int)
+
+    for c in input_land_classes:
+        onehot = (land_win == c).astype(np.float32)
+        feats.append(onehot[mask_2d].reshape(-1, 1))
+        feature_names.append("INIT_LULC_{}".format(c))
+
+    valid_float_full = valid_initial.astype(np.float32)
+
+    for c in input_land_classes:
+        bin_c_full = ((initial_lulc == c) & valid_initial).astype(np.float32)
+        sum_c = box_sum2d(bin_c_full, rad_static)
+        cnt = box_sum2d(valid_float_full, rad_static)
+
+        dens = np.divide(
+            sum_c,
+            cnt,
+            out=np.zeros_like(sum_c, dtype=np.float32),
+            where=cnt > 0
+        )
+
+        dens_win = dens[r0:r1, c0:c1]
+        feats.append(dens_win[mask_2d].reshape(-1, 1))
+        feature_names.append("INIT_LULC_{}_nei_density".format(c))
+
+        del bin_c_full, sum_c, cnt, dens, dens_win
+        gc.collect()
+
+    X = np.concatenate(feats, axis=1).astype(np.float32)
+
+    return X, feature_names
+
+
+def compute_ca_neighborhood_density(
+    base_map_full,
+    valid_full,
+    mask_2d,
+    r0,
+    r1,
+    c0,
+    c1,
+    classes,
+    rad_ca
+):
+    base_win = base_map_full[r0:r1, c0:c1].astype(np.int32)
+    valid_win = valid_full[r0:r1, c0:c1]
+
+    valid_mask_float = valid_win.astype(np.float32)
+    valid_count_win = box_sum2d(valid_mask_float, rad_ca)
+
+    neigh_stack = np.zeros(
+        (base_win.shape[0], base_win.shape[1], len(classes)),
+        dtype=np.float32
+    )
+
+    for i, c in enumerate(classes):
+        bin_c = ((base_win == c) & valid_win).astype(np.float32)
+        sum_c = box_sum2d(bin_c, rad_ca)
+
+        dens_c = np.divide(
+            sum_c,
+            valid_count_win,
+            out=np.zeros_like(sum_c, dtype=np.float32),
+            where=valid_count_win > 0
+        )
+
+        neigh_stack[:, :, i] = dens_c
+
+        del bin_c, sum_c, dens_c
+        gc.collect()
+
+    neigh_all = neigh_stack[mask_2d, :]
+
+    return neigh_all
+
+
+def allocate_by_ca(proba_all, neigh_all, classes, target_counts, alpha, beta):
+    score = alpha * proba_all + beta * neigh_all
+
+    n_cells = score.shape[0]
+    c_num = score.shape[1]
+
+    flat = score.ravel()
+    order = np.argsort(-flat)
+
+    assigned = np.full(n_cells, -1, dtype=np.int32)
+    remaining = target_counts.copy()
+
+    for fid in order:
+        if remaining.sum() == 0:
+            break
+
+        cell = fid // c_num
+        cls_i = fid % c_num
+
+        if assigned[cell] == -1 and remaining[cls_i] > 0:
+            assigned[cell] = cls_i
+            remaining[cls_i] -= 1
+
+    unfilled = np.where(assigned == -1)[0]
+
+    if len(unfilled) > 0:
+        assigned[unfilled] = np.argmax(score[unfilled, :], axis=1)
+
+    pred_labels = classes[assigned]
+
+    return pred_labels, score
+
+
+
+
+# ============================================================
+# 2.5 Spatial block hold-out validation
+# ============================================================
+
+def make_spatial_holdout_vectors(mask_2d, block_size=100, test_fraction=0.20, seed=42):
+    h, w = mask_2d.shape
+
+    rr, cc = np.indices((h, w))
+    block_r = rr // int(block_size)
+    block_c = cc // int(block_size)
+
+    n_block_cols = int(np.ceil(w / float(block_size)))
+    block_id = block_r * n_block_cols + block_c
+
+    valid_blocks = np.unique(block_id[mask_2d])
+
+    if len(valid_blocks) < 5:
+        raise ValueError(
+            "空间块数量过少，无法进行空间留出验证。请减小 SPATIAL_BLOCK_SIZE，例如改为 50 或 30。"
+        )
+
+    rng = np.random.default_rng(seed)
+    shuffled_blocks = valid_blocks.copy()
+    rng.shuffle(shuffled_blocks)
+
+    n_test_blocks = max(1, int(round(len(shuffled_blocks) * float(test_fraction))))
+    test_blocks = shuffled_blocks[:n_test_blocks]
+
+    test_block_mask = np.isin(block_id, test_blocks)
+
+    test_mask_2d = mask_2d & test_block_mask
+    train_mask_2d = mask_2d & (~test_block_mask)
+
+    train_vec = train_mask_2d[mask_2d]
+    test_vec = test_mask_2d[mask_2d]
+
+    info = {
+        "total_blocks": int(len(valid_blocks)),
+        "test_blocks": int(n_test_blocks),
+        "train_blocks": int(len(valid_blocks) - n_test_blocks),
+        "train_samples": int(np.sum(train_vec)),
+        "test_samples": int(np.sum(test_vec))
+    }
+
+    return train_vec, test_vec, info
+
+
+def run_spatial_holdout_validation(
+    X,
+    y,
+    mask_2d,
+    out_metric_csv,
+    out_cm_csv,
+    out_balance_csv,
+    block_size=100,
+    test_fraction=0.20,
+    seed=42
+):
+    print("")
+    print("=" * 100)
+    print("阶段四：开始空间留出验证 spatial hold-out validation")
+    print("=" * 100)
+
+    train_vec, test_vec, info = make_spatial_holdout_vectors(
+        mask_2d=mask_2d,
+        block_size=block_size,
+        test_fraction=test_fraction,
+        seed=seed
+    )
+
+    print("空间块总数: {}".format(info["total_blocks"]))
+    print("训练空间块数: {}".format(info["train_blocks"]))
+    print("测试空间块数: {}".format(info["test_blocks"]))
+    print("训练样本数: {}".format(info["train_samples"]))
+    print("测试样本数: {}".format(info["test_samples"]))
+
+    if info["train_samples"] < 500 or info["test_samples"] < 500:
+        raise ValueError(
+            "空间留出训练或测试样本过少。请减小 SPATIAL_BLOCK_SIZE 或 SPATIAL_TEST_FRACTION。"
+        )
+
+    # Use indices rather than copying the full spatial test feature matrix.
+    train_idx = np.flatnonzero(train_vec)
+    test_idx_all = np.flatnonzero(test_vec)
+
+    X_sp_train = X[train_idx]
+    y_sp_train = y[train_idx]
+
+    y_sp_test_all = y[test_idx_all]
+    train_classes = np.unique(y_sp_train)
+    test_in_train = np.isin(y_sp_test_all, train_classes)
+
+    if np.sum(~test_in_train) > 0:
+        missing_classes = np.unique(y_sp_test_all[~test_in_train])
+        print("")
+        print("警告：空间测试区中存在训练区未出现的类别，这些类别模型无法学习：")
+        print(missing_classes)
+        print("这些类别会在精度解释中作为少数类或缺失训练类说明。")
+
+    test_eval_idx = test_idx_all[test_in_train]
+    y_sp_test_eval = y[test_eval_idx]
+
+    if len(np.unique(y_sp_train)) < 2:
+        raise ValueError("空间留出训练集中少于 2 个类别，无法训练 MLP。请调整空间块大小。")
+
+    scaler_sp = MinMaxScaler()
+    scaler_sp.fit(X_sp_train)
+
+    le_sp = LabelEncoder()
+    le_sp.fit(y_sp_train)
+
+    y_sp_train_enc = le_sp.transform(y_sp_train)
+
+    if USE_BALANCED_TRAINING_SAMPLE:
+        bal_idx, balance_info_sp = make_balanced_sample_indices(
+            y_sp_train,
+            seed=seed,
+            min_per_class=BALANCE_MIN_PER_CLASS,
+            max_per_class=BALANCE_MAX_PER_CLASS
+        )
+        X_fit = scaler_sp.transform(X_sp_train[bal_idx]).astype(np.float32, copy=False)
+        y_fit = y_sp_train_enc[bal_idx]
+    else:
+        balance_info_sp = []
+        X_fit = scaler_sp.transform(X_sp_train).astype(np.float32, copy=False)
+        y_fit = y_sp_train_enc
+
+    model_sp = MLPClassifier(
+        hidden_layer_sizes=MLP_HIDDEN,
+        activation="relu",
+        solver="adam",
+        alpha=0.0001,
+        batch_size=MLP_BATCH,
+        learning_rate="adaptive",
+        learning_rate_init=MLP_LR,
+        max_iter=MLP_MAX_ITER,
+        early_stopping=True,
+        validation_fraction=0.1,
+        n_iter_no_change=MLP_PATIENCE,
+        random_state=seed,
+        verbose=True
+    )
+
+    model_sp.fit(X_fit, y_fit)
+
+    # Predict the spatial test set in chunks to limit peak memory use.
+    pred_sp = predict_labels_in_chunks(
+        model=model_sp,
+        scaler=scaler_sp,
+        label_encoder=le_sp,
+        X=X,
+        batch_size=PREDICT_LABEL_BATCH_SIZE,
+        indices=test_eval_idx
+    )
+
+    oa_sp = accuracy_score(y_sp_test_eval, pred_sp)
+    kappa_sp = cohen_kappa_score(y_sp_test_eval, pred_sp)
+
+    labels_sp = [
+        c for c in EVAL_LULC_CLASSES
+        if (c in np.unique(y_sp_test_eval) or c in np.unique(pred_sp) or c in le_sp.classes_)
+    ]
+
+    cm_sp = confusion_matrix(y_sp_test_eval, pred_sp, labels=labels_sp)
+
+    row_sum = cm_sp.sum(axis=1).astype(np.float64)
+    col_sum = cm_sp.sum(axis=0).astype(np.float64)
+    diag = np.diag(cm_sp).astype(np.float64)
+
+    pa_sp = np.divide(diag, row_sum, out=np.zeros_like(diag), where=row_sum != 0)
+    ua_sp = np.divide(diag, col_sum, out=np.zeros_like(diag), where=col_sum != 0)
+
+    print("")
+    print("空间留出验证结果:")
+    print("Spatial hold-out OA    = {:.4f}".format(oa_sp))
+    print("Spatial hold-out Kappa = {:.4f}".format(kappa_sp))
+
+    with open(out_metric_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Metric", "Value"])
+        writer.writerow(["Validation strategy", "Spatial hold-out validation"])
+        writer.writerow(["Training transition", "2003 CLCD + 2013 driving factors -> 2013 CLCD"])
+        writer.writerow(["Block size pixels", block_size])
+        writer.writerow(["Test fraction", test_fraction])
+        writer.writerow(["Total spatial blocks", info["total_blocks"]])
+        writer.writerow(["Training spatial blocks", info["train_blocks"]])
+        writer.writerow(["Testing spatial blocks", info["test_blocks"]])
+        writer.writerow(["Training samples raw", info["train_samples"]])
+        writer.writerow(["Training samples used after balancing", len(X_fit)])
+        writer.writerow(["Testing samples raw", info["test_samples"]])
+        writer.writerow(["Testing samples evaluated", len(y_sp_test_eval)])
+        writer.writerow(["OA", oa_sp])
+        writer.writerow(["Kappa", kappa_sp])
+        writer.writerow(["Final iterations", model_sp.n_iter_])
+        writer.writerow(["Best validation score", getattr(model_sp, "best_validation_score_", None)])
+        writer.writerow([])
+        writer.writerow(["Class", "ClassName", "ClassName_CN", "UA", "PA", "ReferenceCount", "PredictedCount"])
+
+        for i, c in enumerate(labels_sp):
+            writer.writerow([
+                int(c),
+                LULC_CLASS_NAMES.get(int(c), ""),
+                LULC_CLASS_NAMES_CN.get(int(c), ""),
+                float(ua_sp[i]),
+                float(pa_sp[i]),
+                int(row_sum[i]),
+                int(col_sum[i])
+            ])
+
+    with open(out_cm_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["True/Pred"] + [str(c) for c in labels_sp])
+        for i, c in enumerate(labels_sp):
+            writer.writerow([str(c)] + cm_sp[i, :].tolist())
+
+    with open(out_balance_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Spatial hold-out balanced training sample statistics"])
+        writer.writerow(["Use balanced training sample", USE_BALANCED_TRAINING_SAMPLE])
+        writer.writerow(["Balance min per class", BALANCE_MIN_PER_CLASS])
+        writer.writerow(["Balance max per class", BALANCE_MAX_PER_CLASS])
+        writer.writerow([])
+        writer.writerow(["Class", "ClassName", "ClassName_CN", "OriginalCount", "UsedCount", "Method"])
+
+        for item in balance_info_sp:
+            writer.writerow([
+                item["Class"],
+                item["ClassName"],
+                item.get("ClassName_CN", LULC_CLASS_NAMES_CN.get(int(item["Class"]), "")),
+                item["OriginalCount"],
+                item["UsedCount"],
+                item["Method"]
+            ])
+
+    print("已保存空间留出验证结果: {}".format(out_metric_csv))
+    print("已保存空间留出混淆矩阵: {}".format(out_cm_csv))
+    print("已保存空间留出类别平衡抽样统计: {}".format(out_balance_csv))
+
+    result = {
+        "OA": oa_sp,
+        "Kappa": kappa_sp,
+        "train_samples_raw": info["train_samples"],
+        "train_samples_balanced": len(X_fit),
+        "test_samples": info["test_samples"],
+        "test_samples_evaluated": len(y_sp_test_eval),
+        "total_blocks": info["total_blocks"],
+        "train_blocks": info["train_blocks"],
+        "test_blocks": info["test_blocks"],
+        "balance_info": balance_info_sp
+    }
+
+    del train_idx, test_idx_all, test_eval_idx
+    del X_sp_train, y_sp_train, y_sp_test_all, y_sp_test_eval
+    del X_fit, y_fit, pred_sp
+    del scaler_sp, le_sp, model_sp
+    gc.collect()
+
+    return result
+
+
+
+# ============================================================
+# 3. 训练 ANN 模型
+# ============================================================
+
+def train_ann_model(
+    X_train_period,
+    y_train_period,
+    stage_name,
+    out_holdout_csv,
+    out_holdout_cm_csv,
+    out_balance_csv
+):
+    print("")
+    print("=" * 100)
+    print("开始训练 ANN：{}".format(stage_name))
+    print("=" * 100)
+
+    X_tr, X_te, y_tr, y_te = safe_train_test_split(
+        X_train_period,
+        y_train_period,
+        test_size=TEST_SIZE,
+        random_state=SEED
+    )
+
+    scaler = MinMaxScaler()
+    scaler.fit(X_tr)
+
+    le = LabelEncoder()
+    le.fit(y_train_period)
+
+    y_tr_enc = le.transform(y_tr)
+
+    classes = le.classes_.astype(int)
+    C = len(classes)
+
+    print("")
+    print("ANN 输出类别：")
+    print(classes)
+
+    if 6 in classes:
+        raise ValueError("错误：Class 6 Snow/Ice 进入了 ANN 输出类别，请检查 INVALID_LULC_VALUES。")
+
+    if USE_BALANCED_TRAINING_SAMPLE:
+        main_bal_idx, balance_info = make_balanced_sample_indices(
+            y_tr,
+            seed=SEED,
+            min_per_class=BALANCE_MIN_PER_CLASS,
+            max_per_class=BALANCE_MAX_PER_CLASS
+        )
+
+        # Scale only the balanced samples used for model fitting.
+        X_fit = scaler.transform(X_tr[main_bal_idx]).astype(np.float32, copy=False)
+        y_fit = y_tr_enc[main_bal_idx]
+
+        print("")
+        print("类别平衡训练样本统计：")
+        for item in balance_info:
+            print("Class {} {}: 原始 {}, 使用 {}, 方法 {}".format(
+                item["Class"],
+                item["ClassName"],
+                item["OriginalCount"],
+                item["UsedCount"],
+                item["Method"]
+            ))
+    else:
+        balance_info = []
+        X_fit = scaler.transform(X_tr).astype(np.float32, copy=False)
+        y_fit = y_tr_enc
+
+    model = MLPClassifier(
+        hidden_layer_sizes=MLP_HIDDEN,
+        activation="relu",
+        solver="adam",
+        alpha=0.0001,
+        batch_size=MLP_BATCH,
+        learning_rate="adaptive",
+        learning_rate_init=MLP_LR,
+        max_iter=MLP_MAX_ITER,
+        early_stopping=True,
+        validation_fraction=0.1,
+        n_iter_no_change=MLP_PATIENCE,
+        random_state=SEED,
+        verbose=True
+    )
+
+    model.fit(X_fit, y_fit)
+
+    # Predict the random hold-out set in chunks.
+    hold_pred = predict_labels_in_chunks(
+        model=model,
+        scaler=scaler,
+        label_encoder=le,
+        X=X_te,
+        batch_size=PREDICT_LABEL_BATCH_SIZE
+    )
+
+    hold_acc = accuracy_score(y_te, hold_pred)
+    hold_kappa = cohen_kappa_score(y_te, hold_pred)
+
+    print("")
+    print("{} 随机测试集精度:".format(stage_name))
+    print("ANN random holdout OA    = {:.4f}".format(hold_acc))
+    print("ANN random holdout Kappa = {:.4f}".format(hold_kappa))
+    print("最终迭代次数: {}".format(model.n_iter_))
+    print("最佳验证分数: {}".format(getattr(model, "best_validation_score_", None)))
+
+    labels = [
+        c for c in EVAL_LULC_CLASSES
+        if (c in np.unique(y_te) or c in np.unique(hold_pred) or c in classes)
+    ]
+
+    save_holdout_report(
+        out_metric_csv=out_holdout_csv,
+        out_cm_csv=out_holdout_cm_csv,
+        y_true=y_te,
+        y_pred=hold_pred,
+        labels=labels,
+        oa=hold_acc,
+        kappa=hold_kappa,
+        stage_name=stage_name,
+        model=model
+    )
+
+    save_balance_info_csv(
+        path=out_balance_csv,
+        balance_info=balance_info
+    )
+
+    del X_tr, X_te
+    del y_tr, y_te, y_tr_enc, hold_pred
+    try:
+        del X_fit, y_fit, main_bal_idx
+    except NameError:
+        pass
+    gc.collect()
+
+    return model, scaler, le, classes, C, hold_acc, hold_kappa, balance_info
+
+
+
+# ============================================================
+# 4. 数量约束函数
+# ============================================================
+
+
+def normalize_counts_to_total(raw_counts_float, total_cells):
+    raw_counts_float = np.asarray(raw_counts_float, dtype=np.float64)
+    raw_counts_float[raw_counts_float < 0] = 0.0
+
+    if raw_counts_float.sum() <= 0:
+        raise ValueError("Extrapolated target counts are all zero and cannot be normalized.")
+
+    scaled = raw_counts_float / raw_counts_float.sum() * int(total_cells)
+
+    floor_counts = np.floor(scaled).astype(np.int64)
+    diff = int(total_cells) - int(floor_counts.sum())
+
+    remainders = scaled - floor_counts
+
+    if diff > 0:
+        order = np.argsort(-remainders)
+        for i in range(diff):
+            floor_counts[order[i % len(order)]] += 1
+    elif diff < 0:
+        order = np.argsort(remainders)
+        need_remove = -diff
+        removed = 0
+        idx_pos = 0
+
+        while removed < need_remove:
+            j = order[idx_pos % len(order)]
+            if floor_counts[j] > 0:
+                floor_counts[j] -= 1
+                removed += 1
+            idx_pos += 1
+
+    return floor_counts.astype(np.int64)
+
+
+def estimate_2023_target_counts_by_trend(
+    im2003,
+    im2013,
+    valid2003,
+    valid2013,
+    r0,
+    r1,
+    c0,
+    c1,
+    classes,
+    total_pred_cells,
+    trend_strength=1.0
+):
+    """
+    Estimate 2023 class demand only from the 2003-2013 historical trend.
+
+    Observed 2023 class counts are not accessed in this function.
+    """
+    win2003 = im2003[r0:r1, c0:c1]
+    win2013 = im2013[r0:r1, c0:c1]
+    common_valid = (
+        valid2003[r0:r1, c0:c1]
+        & valid2013[r0:r1, c0:c1]
+    )
+
+    count2003 = []
+    count2013 = []
+    raw_target2023 = []
+
+    for c in classes:
+        n03 = int(np.sum((win2003 == c) & common_valid))
+        n13 = int(np.sum((win2013 == c) & common_valid))
+        raw_target = float(n13) + float(trend_strength) * (float(n13) - float(n03))
+        raw_target = max(raw_target, 0.0)
+
+        count2003.append(n03)
+        count2013.append(n13)
+        raw_target2023.append(raw_target)
+
+    raw_target2023 = np.asarray(raw_target2023, dtype=np.float64)
+    if raw_target2023.sum() <= 0:
+        raw_target2023 = np.asarray(count2013, dtype=np.float64)
+
+    target_counts = normalize_counts_to_total(raw_target2023, total_pred_cells)
+
+    info = []
+    for i, c in enumerate(classes):
+        info.append({
+            "Class": int(c),
+            "ClassName": LULC_CLASS_NAMES.get(int(c), ""),
+            "ClassName_CN": LULC_CLASS_NAMES_CN.get(int(c), ""),
+            "Count2003": int(count2003[i]),
+            "Count2013": int(count2013[i]),
+            "Change2003_2013": int(count2013[i] - count2003[i]),
+            "RawTarget2023": float(raw_target2023[i]),
+            "FinalTarget2023": int(target_counts[i]),
+            "Area2023_ha": float(target_counts[i]) * PIXEL_AREA_HA
+        })
+
+    return target_counts, info
+
+
+def estimate_2033_target_counts_by_trend(
+    im2013,
+    im2023,
+    valid2013,
+    valid2023,
+    r0,
+    r1,
+    c0,
+    c1,
+    classes,
+    total_pred_cells,
+    trend_strength=1.0
+):
+    win2013 = im2013[r0:r1, c0:c1]
+    win2023 = im2023[r0:r1, c0:c1]
+
+    common_valid = (
+        valid2013[r0:r1, c0:c1]
+        & valid2023[r0:r1, c0:c1]
+    )
+
+    count2013 = []
+    count2023 = []
+    raw_target2033 = []
+
+    for c in classes:
+        n13 = int(np.sum((win2013 == c) & common_valid))
+        n23 = int(np.sum((win2023 == c) & common_valid))
+
+        raw_target = float(n23) + float(trend_strength) * (float(n23) - float(n13))
+
+        if raw_target < 0:
+            raw_target = 0.0
+
+        count2013.append(n13)
+        count2023.append(n23)
+        raw_target2033.append(raw_target)
+
+    raw_target2033 = np.asarray(raw_target2033, dtype=np.float64)
+
+    if raw_target2033.sum() <= 0:
+        print("警告：趋势外推后的 2033 目标数量全为 0，改用 2023 类别数量。")
+        raw_target2033 = np.asarray(count2023, dtype=np.float64)
+
+    target_counts = normalize_counts_to_total(
+        raw_counts_float=raw_target2033,
+        total_cells=total_pred_cells
+    )
+
+    info = []
+
+    for i, c in enumerate(classes):
+        info.append({
+            "Class": int(c),
+            "ClassName": LULC_CLASS_NAMES.get(int(c), ""),
+            "ClassName_CN": LULC_CLASS_NAMES_CN.get(int(c), ""),
+            "Count2013": int(count2013[i]),
+            "Count2023": int(count2023[i]),
+            "Change2013_2023": int(count2023[i] - count2013[i]),
+            "RawTarget2033": float(raw_target2033[i]),
+            "FinalTarget2033": int(target_counts[i]),
+            "Area2033_ha": float(target_counts[i]) * PIXEL_AREA_HA
+        })
+
+    return target_counts, info
+
+
+# ============================================================
+# 5. 保存结果表函数
+# ============================================================
+
+def save_holdout_report(
+    out_metric_csv,
+    out_cm_csv,
+    y_true,
+    y_pred,
+    labels,
+    oa,
+    kappa,
+    stage_name,
+    model
+):
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+
+    row_sum = cm.sum(axis=1).astype(np.float64)
+    col_sum = cm.sum(axis=0).astype(np.float64)
+    diag = np.diag(cm).astype(np.float64)
+
+    pa = np.divide(diag, row_sum, out=np.zeros_like(diag), where=row_sum != 0)
+    ua = np.divide(diag, col_sum, out=np.zeros_like(diag), where=col_sum != 0)
+
+    with open(out_metric_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+
+        writer.writerow(["Metric", "Value"])
+        writer.writerow(["Stage", stage_name])
+        writer.writerow(["Random holdout OA", oa])
+        writer.writerow(["Random holdout Kappa", kappa])
+        writer.writerow(["Final iterations", model.n_iter_])
+        writer.writerow(["Best validation score", getattr(model, "best_validation_score_", None)])
+
+        writer.writerow([])
+        writer.writerow(["Class", "ClassName", "ClassName_CN", "UA", "PA", "ReferenceCount", "PredictedCount"])
+
+        for i, c in enumerate(labels):
+            writer.writerow([
+                int(c),
+                LULC_CLASS_NAMES.get(int(c), ""),
+                LULC_CLASS_NAMES_CN.get(int(c), ""),
+                float(ua[i]),
+                float(pa[i]),
+                int(row_sum[i]),
+                int(col_sum[i])
+            ])
+
+    with open(out_cm_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["True/Pred"] + [str(c) for c in labels])
+
+        for i, c in enumerate(labels):
+            writer.writerow([str(c)] + cm[i, :].tolist())
+
+    print("已保存随机验证精度: {}".format(out_metric_csv))
+    print("已保存随机验证混淆矩阵: {}".format(out_cm_csv))
+
+
+def save_balance_info_csv(path, balance_info):
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+
+        writer.writerow(["Balanced training sample statistics"])
+        writer.writerow(["Use balanced training sample", USE_BALANCED_TRAINING_SAMPLE])
+        writer.writerow(["Balance min per class", BALANCE_MIN_PER_CLASS])
+        writer.writerow(["Balance max per class", BALANCE_MAX_PER_CLASS])
+        writer.writerow([])
+        writer.writerow(["Class", "ClassName", "ClassName_CN", "OriginalCount", "UsedCount", "Method"])
+
+        for item in balance_info:
+            writer.writerow([
+                item["Class"],
+                item["ClassName"],
+                item["ClassName_CN"],
+                item["OriginalCount"],
+                item["UsedCount"],
+                item["Method"]
+            ])
+
+    print("已保存类别平衡抽样统计: {}".format(path))
+
+
+def save_2023_accuracy_report(
+    out_cm_csv,
+    out_report_csv,
+    y_true,
+    y_pred,
+    labels,
+    hold_acc,
+    hold_kappa,
+    stage_name
+):
+    oa = accuracy_score(y_true, y_pred)
+    kappa = cohen_kappa_score(y_true, y_pred)
+
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+
+    row_sum = cm.sum(axis=1).astype(np.float64)
+    col_sum = cm.sum(axis=0).astype(np.float64)
+    diag = np.diag(cm).astype(np.float64)
+
+    pa = np.divide(diag, row_sum, out=np.zeros_like(diag), where=row_sum != 0)
+    ua = np.divide(diag, col_sum, out=np.zeros_like(diag), where=col_sum != 0)
+
+    with open(out_cm_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["True/Pred"] + [str(c) for c in labels])
+
+        for i, c in enumerate(labels):
+            writer.writerow([str(c)] + cm[i, :].tolist())
+
+    with open(out_report_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+
+        writer.writerow(["Metric", "Value"])
+        writer.writerow(["Stage", stage_name])
+        writer.writerow(["ANN random holdout OA", hold_acc])
+        writer.writerow(["ANN random holdout Kappa", hold_kappa])
+        writer.writerow(["OA 2023 ANN-CA backcasting", oa])
+        writer.writerow(["Kappa 2023 ANN-CA backcasting", kappa])
+
+        writer.writerow([])
+        writer.writerow([
+            "Class",
+            "ClassName",
+            "ClassName_CN",
+            "UA",
+            "PA",
+            "ReferenceCount2023",
+            "PredictedCount2023"
+        ])
+
+        for i, c in enumerate(labels):
+            writer.writerow([
+                int(c),
+                LULC_CLASS_NAMES.get(int(c), ""),
+                LULC_CLASS_NAMES_CN.get(int(c), ""),
+                float(ua[i]),
+                float(pa[i]),
+                int(row_sum[i]),
+                int(col_sum[i])
+            ])
+
+    print("")
+    print("2023 ANN-CA 预测精度：")
+    print("OA    = {:.4f}".format(oa))
+    print("Kappa = {:.4f}".format(kappa))
+
+    print("")
+    print("已保存 2023 混淆矩阵: {}".format(out_cm_csv))
+    print("已保存 2023 精度报告: {}".format(out_report_csv))
+
+    return oa, kappa
+
+
+def save_2023_class_statistics(
+    out_csv,
+    raw_count_2003,
+    raw_count_2013,
+    raw_count_2023,
+    y_train_period,
+    y_true_2023,
+    pred_2023
+):
+    train_label_count = {
+        int(c): int(np.sum(y_train_period == c))
+        for c in OFFICIAL_LULC_CLASSES
+    }
+
+    ref2023_count = {
+        int(c): int(np.sum(y_true_2023 == c))
+        for c in OFFICIAL_LULC_CLASSES
+    }
+
+    pred2023_count = {
+        int(c): int(np.sum(pred_2023 == c))
+        for c in OFFICIAL_LULC_CLASSES
+    }
+
+    with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+
+        writer.writerow([
+            "Class",
+            "ClassName",
+            "ClassName_CN",
+            "Raw_2003_count",
+            "Raw_2013_count",
+            "Raw_2023_count",
+            "Used_label_2013_count",
+            "Eval_reference_2023_count",
+            "Predicted_2023_count",
+            "Treatment"
+        ])
+
+        for c in OFFICIAL_LULC_CLASSES:
+            raw03 = raw_count_2003.get(c, 0)
+            raw13 = raw_count_2013.get(c, 0)
+            raw23 = raw_count_2023.get(c, 0)
+            label_count = train_label_count.get(c, 0)
+            ref_count = ref2023_count.get(c, 0)
+            pred_count = pred2023_count.get(c, 0)
+
+            if c == 6:
+                treatment = "excluded_snow_ice"
+            elif c in INVALID_LULC_VALUES:
+                treatment = "excluded_invalid_class"
+            elif label_count == 0 and ref_count == 0:
+                treatment = "absent_zero_samples"
+            elif label_count == 0 and ref_count > 0:
+                treatment = "not_seen_in_training_interpret_with_caution"
+            elif label_count < MINORITY_COUNT_THRESHOLD or ref_count < MINORITY_COUNT_THRESHOLD:
+                treatment = "minority_class_interpret_with_caution"
+            else:
+                treatment = "included"
+
+            writer.writerow([
+                int(c),
+                LULC_CLASS_NAMES.get(int(c), ""),
+                LULC_CLASS_NAMES_CN.get(int(c), ""),
+                int(raw03),
+                int(raw13),
+                int(raw23),
+                int(label_count),
+                int(ref_count),
+                int(pred_count),
+                treatment
+            ])
+
+    print("已保存 2023 类别统计: {}".format(out_csv))
+
+
+def save_target_counts_2023_csv(out_csv, target_info):
+    with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "Class", "ClassName", "ClassName_CN",
+            "Count2003", "Count2013", "Change2003_2013",
+            "RawTarget2023", "FinalTarget2023", "Area2023_ha"
+        ])
+        for item in target_info:
+            writer.writerow([
+                item["Class"], item["ClassName"], item["ClassName_CN"],
+                item["Count2003"], item["Count2013"], item["Change2003_2013"],
+                item["RawTarget2023"], item["FinalTarget2023"], item["Area2023_ha"]
+            ])
+    print("Saved 2023 target counts estimated from the 2003-2013 trend: {}".format(out_csv))
+
+
+def save_target_counts_2033_csv(out_csv, target_info):
+    with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+
+        writer.writerow([
+            "Class",
+            "ClassName",
+            "ClassName_CN",
+            "Count2013",
+            "Count2023",
+            "Change2013_2023",
+            "RawTarget2033",
+            "FinalTarget2033",
+            "Area2033_ha"
+        ])
+
+        for item in target_info:
+            writer.writerow([
+                item["Class"],
+                item["ClassName"],
+                item["ClassName_CN"],
+                item["Count2013"],
+                item["Count2023"],
+                item["Change2013_2023"],
+                item["RawTarget2033"],
+                item["FinalTarget2033"],
+                item["Area2033_ha"]
+            ])
+
+    print("已保存 2033 数量约束表: {}".format(out_csv))
+
+
+def save_prediction_2033_stats_csv(out_csv, pred_labels, classes):
+    with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+
+        writer.writerow([
+            "Class",
+            "ClassName",
+            "ClassName_CN",
+            "PredictedCount2033",
+            "PredictedArea2033_ha"
+        ])
+
+        for c in classes:
+            n = int(np.sum(pred_labels == c))
+            area_ha = n * PIXEL_AREA_HA
+
+            writer.writerow([
+                int(c),
+                LULC_CLASS_NAMES.get(int(c), ""),
+                LULC_CLASS_NAMES_CN.get(int(c), ""),
+                n,
+                area_ha
+            ])
+
+    print("已保存 2033 预测类别统计: {}".format(out_csv))
+
+
+def save_parameter_table(out_csv):
+    with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+
+        writer.writerow(["Parameter", "Value"])
+        writer.writerow(["Task 1", "2003-2013 training with 2013 driving factors, predict 2023"])
+        writer.writerow(["Task 2", "2013-2023 training with 2023 driving factors, predict 2033"])
+        writer.writerow(["Driving factor scheme", "No 2003 driving factors are used; 2013 factors are used for Stage 1, 2023 factors are used for Stage 2"])
+        writer.writerow(["2023 target demand", "Extrapolated from 2003-2013 class-count trend; observed 2023 totals are not used"])
+        writer.writerow(["TREND_STRENGTH_2023", TREND_STRENGTH_2023])
+        writer.writerow(["2033 target demand", "Extrapolated from 2013-2023 class-count trend"])
+        writer.writerow(["TREND_STRENGTH_2033", TREND_STRENGTH_2033])
+        writer.writerow(["Invalid LULC values", str(INVALID_LULC_VALUES)])
+        writer.writerow(["Excluded class", "6 = Snow/Ice"])
+        writer.writerow(["KERNEL_STATIC", KERNEL_STATIC])
+        writer.writerow(["KERNEL_CA", KERNEL_CA])
+        writer.writerow(["Moore neighborhood", "{}x{}".format(KERNEL_CA, KERNEL_CA)])
+        writer.writerow(["ALPHA", ALPHA])
+        writer.writerow(["BETA", BETA])
+        writer.writerow(["MLP hidden layers", str(MLP_HIDDEN)])
+        writer.writerow(["Hidden-layer activation", "relu"])
+        writer.writerow(["Output-layer activation", "softmax (implicit in sklearn MLPClassifier multiclass probabilities)"])
+        writer.writerow(["Optimizer", "adam"])
+        writer.writerow(["Learning rate", MLP_LR])
+        writer.writerow(["Batch size", MLP_BATCH])
+        writer.writerow(["Max iterations", MLP_MAX_ITER])
+        writer.writerow(["Early stopping", True])
+        writer.writerow(["Validation fraction in MLP", 0.1])
+        writer.writerow(["n_iter_no_change", MLP_PATIENCE])
+        writer.writerow(["Random holdout split", "{} / {}".format(1 - TEST_SIZE, TEST_SIZE)])
+        writer.writerow(["Use balanced training sample", USE_BALANCED_TRAINING_SAMPLE])
+        writer.writerow(["Balance min per class", BALANCE_MIN_PER_CLASS])
+        writer.writerow(["Balance max per class", BALANCE_MAX_PER_CLASS])
+        writer.writerow(["Prediction-border completion", "Nearest valid simulated class; no observed future class labels copied"])
+        writer.writerow(["Pretrained model weights included", False])
+        writer.writerow(["Fitted scaler included", False])
+        writer.writerow(["Predict batch size", PREDICT_BATCH_SIZE])
+        writer.writerow(["Spatial holdout enabled", RUN_SPATIAL_HOLDOUT_2023])
+        writer.writerow(["Spatial holdout block size", SPATIAL_BLOCK_SIZE])
+        writer.writerow(["Spatial holdout test fraction", SPATIAL_TEST_FRACTION])
+        writer.writerow(["Pixel size m", PIXEL_SIZE_M])
+        writer.writerow(["Random seed", SEED])
+
+    print("已保存参数表: {}".format(out_csv))
+
+
+# ============================================================
+# 6. 主程序
+# ============================================================
+
+print("")
+print("=" * 100)
+print("ANN-CA：同时预测 2023 和 2033")
+print("=" * 100)
+
+# ------------------------------------------------------------
+# 6.1 读取土地利用
+# ------------------------------------------------------------
+
+print("")
+print("[1/12] 读取 2003、2013、2023 土地利用栅格...")
+
+ds2003, im2003, nodata_2003 = read_raster(file_land2003)
+ds2013, im2013, nodata_2013 = read_raster(file_land2013)
+ds2023, im2023, nodata_2023 = read_raster(file_land2023)
+
+check_alignment(ds2003, ds2013, "2013 土地利用")
+check_alignment(ds2003, ds2023, "2023 土地利用")
+
+raw_count_2003 = count_lulc_classes(im2003, nodata_2003)
+raw_count_2013 = count_lulc_classes(im2013, nodata_2013)
+raw_count_2023 = count_lulc_classes(im2023, nodata_2023)
+
+print("")
+print("原始土地利用类别像元数量统计：")
+for c in OFFICIAL_LULC_CLASSES:
+    print(
+        "Class {} ({}/{}): 2003={}, 2013={}, 2023={}".format(
+            c,
+            LULC_CLASS_NAMES.get(c, ""),
+            LULC_CLASS_NAMES_CN.get(c, ""),
+            raw_count_2003.get(c, 0),
+            raw_count_2013.get(c, 0),
+            raw_count_2023.get(c, 0)
+        )
+    )
+
+H, W = im2003.shape
+border = max(R_STATIC, R_CA)
+
+r0 = border
+r1 = H - border
+c0 = border
+c1 = W - border
+
+if r1 <= r0 or c1 <= c0:
+    raise ValueError("栅格太小，裁掉邻域边界后没有剩余像元。")
+
+valid2003 = make_valid_mask(im2003, nodata_2003)
+valid2013 = make_valid_mask(im2013, nodata_2013)
+valid2023 = make_valid_mask(im2023, nodata_2023)
+
+# ------------------------------------------------------------
+# 6.2 对齐驱动因子
+# ------------------------------------------------------------
+
+print("")
+print("[2/12] 对齐 2013、2023 驱动因子...")
+
+FACTOR_TIFS_2013 = prepare_factor_dict(
+    raw_dict=FACTOR_TIFS_2013_RAW,
+    template_path=file_land2013,
+    aligned_dir=ALIGNED_2013_DIR,
+    tag="2013"
+)
+
+# 2023 驱动因子用于学习 2013->2023 时，对齐到 2013 模板
+FACTOR_TIFS_2023_FOR_TRAIN = prepare_factor_dict(
+    raw_dict=FACTOR_TIFS_2023_RAW,
+    template_path=file_land2013,
+    aligned_dir=ALIGNED_2023_TRAIN_DIR,
+    tag="2023_for_train"
+)
+
+# 2023 驱动因子用于预测 2033 时，对齐到 2023 模板
+FACTOR_TIFS_2023_FOR_PRED = prepare_factor_dict(
+    raw_dict=FACTOR_TIFS_2023_RAW,
+    template_path=file_land2023,
+    aligned_dir=ALIGNED_2023_PRED_DIR,
+    tag="2023_for_pred"
+)
+
+# ============================================================
+# 第一阶段：预测 2023
+# ============================================================
+
+print("")
+print("=" * 100)
+print("第一阶段：学习 2003 -> 2013，使用 2013 驱动因子预测 2023")
+print("=" * 100)
+
+input_land_classes_2023 = get_valid_classes(im2003, im2013)
+
+print("")
+print("第一阶段输入土地利用类别：")
+print(input_land_classes_2023)
+
+mask_train_2023 = valid2003[r0:r1, c0:c1] & valid2013[r0:r1, c0:c1]
+mask_pred_2023 = valid2013[r0:r1, c0:c1]
+
+n_train_2023 = int(mask_train_2023.sum())
+n_pred_2023 = int(mask_pred_2023.sum())
+
+print("")
+print("第一阶段训练有效样本数 2003->2013: {}".format(n_train_2023))
+print("第一阶段预测有效样本数 2013->2023: {}".format(n_pred_2023))
+
+if n_train_2023 == 0 or n_pred_2023 == 0:
+    raise ValueError("第一阶段有效样本数为 0，请检查数据。")
+
+print("")
+print("[3/12] 构建第一阶段训练特征：2013 驱动因子 + 2003 土地利用...")
+
+X_train_2023, feature_names_2023 = build_transition_feature_matrix(
+    factor_tifs=FACTOR_TIFS_2013,
+    initial_lulc=im2003,
+    valid_initial=valid2003,
+    mask_2d=mask_train_2023,
+    r0=r0,
+    r1=r1,
+    c0=c0,
+    c1=c1,
+    rad_static=R_STATIC,
+    ref_ds=ds2013,
+    input_land_classes=input_land_classes_2023
+)
+
+y_train_2023 = im2013[r0:r1, c0:c1][mask_train_2023].astype(int)
+
+print("第一阶段训练特征矩阵大小: {}".format(X_train_2023.shape))
+print("第一阶段训练标签数量: {}".format(len(y_train_2023)))
+
+# ------------------------------------------------------------
+# Spatial block hold-out validation; this produces separate validation outputs and does not alter formal simulations.
+# ------------------------------------------------------------
+if RUN_SPATIAL_HOLDOUT_2023:
+    spatial_result_2023 = run_spatial_holdout_validation(
+        X=X_train_2023,
+        y=y_train_2023,
+        mask_2d=mask_train_2023,
+        out_metric_csv=OUT_SPATIAL_HOLDOUT_CSV,
+        out_cm_csv=OUT_SPATIAL_HOLDOUT_CM_CSV,
+        out_balance_csv=OUT_SPATIAL_HOLDOUT_BALANCE_CSV,
+        block_size=SPATIAL_BLOCK_SIZE,
+        test_fraction=SPATIAL_TEST_FRACTION,
+        seed=SEED
+    )
+else:
+    spatial_result_2023 = None
+
+print("")
+print("[4/12] 训练第一阶段 ANN 模型...")
+
+model_2023, scaler_2023, le_2023, classes_2023, C_2023, hold_acc_2023, hold_kappa_2023, balance_info_2023 = train_ann_model(
+    X_train_period=X_train_2023,
+    y_train_period=y_train_2023,
+    stage_name="Stage 1: 2003->2013 training with 2013 driving factors for 2023 prediction",
+    out_holdout_csv=os.path.join(str(OUT_DIR), "ann_random_holdout_2003_2013_for_2023.csv"),
+    out_holdout_cm_csv=os.path.join(str(OUT_DIR), "ann_random_holdout_cm_2003_2013_for_2023.csv"),
+    out_balance_csv=OUT_BALANCE_2023_CSV
+)
+
+train_feature_count_2023 = int(X_train_2023.shape[1])
+
+del X_train_2023
+gc.collect()
+
+print("")
+print("[5/12] 构建第一阶段预测特征：2013 驱动因子 + 2013 土地利用...")
+
+X_pred_2023, feature_names_pred_2023 = build_transition_feature_matrix(
+    factor_tifs=FACTOR_TIFS_2013,
+    initial_lulc=im2013,
+    valid_initial=valid2013,
+    mask_2d=mask_pred_2023,
+    r0=r0,
+    r1=r1,
+    c0=c0,
+    c1=c1,
+    rad_static=R_STATIC,
+    ref_ds=ds2013,
+    input_land_classes=input_land_classes_2023
+)
+
+if X_pred_2023.shape[1] != train_feature_count_2023:
+    raise ValueError("第一阶段训练特征和预测特征数量不一致。")
+
+print("")
+print("[6/12] 第一阶段 ANN 分批预测 2023 概率...")
+
+proba_2023 = predict_proba_in_chunks(
+    model=model_2023,
+    scaler=scaler_2023,
+    X=X_pred_2023,
+    n_output_classes=C_2023,
+    batch_size=PREDICT_BATCH_SIZE
+)
+
+del X_pred_2023
+gc.collect()
+
+print("")
+print("[7/12] 第一阶段 CA 邻域密度 + 2023 数量约束分配...")
+
+neigh_2023 = compute_ca_neighborhood_density(
+    base_map_full=im2013,
+    valid_full=valid2013,
+    mask_2d=mask_pred_2023,
+    r0=r0,
+    r1=r1,
+    c0=c0,
+    c1=c1,
+    classes=classes_2023,
+    rad_ca=R_CA
+)
+
+target_counts_2023, target_info_2023 = estimate_2023_target_counts_by_trend(
+    im2003=im2003,
+    im2013=im2013,
+    valid2003=valid2003,
+    valid2013=valid2013,
+    r0=r0,
+    r1=r1,
+    c0=c0,
+    c1=c1,
+    classes=classes_2023,
+    total_pred_cells=n_pred_2023,
+    trend_strength=TREND_STRENGTH_2023
+)
+
+save_target_counts_2023_csv(
+    out_csv=OUT_TARGET_2023_CSV,
+    target_info=target_info_2023
+)
+
+pred_labels_2023, score_2023 = allocate_by_ca(
+    proba_all=proba_2023,
+    neigh_all=neigh_2023,
+    classes=classes_2023,
+    target_counts=target_counts_2023,
+    alpha=ALPHA,
+    beta=BETA
+)
+
+# Observed 2023 labels are loaded only after simulation for accuracy assessment.
+y_true_2023 = im2023[r0:r1, c0:c1][mask_pred_2023].astype(int)
+
+del proba_2023, neigh_2023, score_2023
+gc.collect()
+
+pred_full_2023 = np.full(
+    im2013.shape,
+    fill_value=(nodata_2013 if nodata_2013 is not None else 0),
+    dtype=np.int32
+)
+
+win = pred_full_2023[r0:r1, c0:c1]
+win_flat = win.ravel()
+mask_flat = mask_pred_2023.ravel()
+win_flat[mask_flat] = pred_labels_2023
+pred_full_2023[r0:r1, c0:c1] = win_flat.reshape(win.shape)
+
+# Complete border cells from the nearest simulated class.
+# The 2013 map is used only to define the valid simulation domain.
+pred_full_2023 = complete_prediction_extent(
+    pred_full=pred_full_2023,
+    domain_full=im2013,
+    pred_nodata=nodata_2013,
+    domain_nodata=nodata_2013,
+    out_csv=OUT_AREA_CHECK_2023_CSV,
+    stage_name="2023 prediction"
+)
+
+save_as_gtiff(
+    template_ds=ds2013,
+    array2d=pred_full_2023,
+    out_path=OUT_TIF_2023,
+    nodata=nodata_2013,
+    dtype=gdal.GDT_Int16
+)
+
+eval_mask_2023 = np.isin(y_true_2023, EVAL_LULC_CLASSES)
+
+y_eval_2023 = y_true_2023[eval_mask_2023]
+p_eval_2023 = pred_labels_2023[eval_mask_2023]
+
+eval_labels_2023 = [
+    c for c in EVAL_LULC_CLASSES
+    if (np.sum(y_eval_2023 == c) > 0 or np.sum(p_eval_2023 == c) > 0 or c in classes_2023)
+]
+
+oa_2023, kappa_2023 = save_2023_accuracy_report(
+    out_cm_csv=OUT_CM_2023_CSV,
+    out_report_csv=OUT_REPORT_2023_CSV,
+    y_true=y_eval_2023,
+    y_pred=p_eval_2023,
+    labels=eval_labels_2023,
+    hold_acc=hold_acc_2023,
+    hold_kappa=hold_kappa_2023,
+    stage_name="Stage 1: 2003->2013 training with 2013 driving factors, predict 2023"
+)
+
+save_2023_class_statistics(
+    out_csv=OUT_CLASS_STATS_2023_CSV,
+    raw_count_2003=raw_count_2003,
+    raw_count_2013=raw_count_2013,
+    raw_count_2023=raw_count_2023,
+    y_train_period=y_train_2023,
+    y_true_2023=y_true_2023,
+    pred_2023=pred_labels_2023
+)
+
+# 释放第一阶段模型和中间变量，给第二阶段腾内存
+del model_2023, scaler_2023, le_2023
+del pred_full_2023
+gc.collect()
+
+# ============================================================
+# 第二阶段：预测 2033
+# ============================================================
+
+print("")
+print("=" * 100)
+print("第二阶段：学习 2013 -> 2023，使用 2023 驱动因子预测 2033")
+print("=" * 100)
+
+input_land_classes_2033 = get_valid_classes(im2013, im2023)
+
+print("")
+print("第二阶段输入土地利用类别：")
+print(input_land_classes_2033)
+
+mask_train_2033 = valid2013[r0:r1, c0:c1] & valid2023[r0:r1, c0:c1]
+mask_pred_2033 = valid2023[r0:r1, c0:c1]
+
+n_train_2033 = int(mask_train_2033.sum())
+n_pred_2033 = int(mask_pred_2033.sum())
+
+print("")
+print("第二阶段训练有效样本数 2013->2023: {}".format(n_train_2033))
+print("第二阶段预测 2033 有效像元数: {}".format(n_pred_2033))
+
+if n_train_2033 == 0 or n_pred_2033 == 0:
+    raise ValueError("第二阶段有效样本数为 0，请检查数据。")
+
+print("")
+print("[8/12] 构建第二阶段训练特征：2023 驱动因子 + 2013 土地利用...")
+
+X_train_2033, feature_names_2033 = build_transition_feature_matrix(
+    factor_tifs=FACTOR_TIFS_2023_FOR_TRAIN,
+    initial_lulc=im2013,
+    valid_initial=valid2013,
+    mask_2d=mask_train_2033,
+    r0=r0,
+    r1=r1,
+    c0=c0,
+    c1=c1,
+    rad_static=R_STATIC,
+    ref_ds=ds2013,
+    input_land_classes=input_land_classes_2033
+)
+
+y_train_2033 = im2023[r0:r1, c0:c1][mask_train_2033].astype(int)
+
+print("第二阶段训练特征矩阵大小: {}".format(X_train_2033.shape))
+print("第二阶段训练标签数量: {}".format(len(y_train_2033)))
+
+print("")
+print("[9/12] 训练第二阶段 ANN 模型...")
+
+model_2033, scaler_2033, le_2033, classes_2033, C_2033, hold_acc_2033, hold_kappa_2033, balance_info_2033 = train_ann_model(
+    X_train_period=X_train_2033,
+    y_train_period=y_train_2033,
+    stage_name="Stage 2: 2013->2023 training for 2033 prediction",
+    out_holdout_csv=OUT_HOLDOUT_2033_CSV,
+    out_holdout_cm_csv=OUT_HOLDOUT_2033_CM_CSV,
+    out_balance_csv=OUT_BALANCE_2033_CSV
+)
+
+train_feature_count_2033 = int(X_train_2033.shape[1])
+
+del X_train_2033
+gc.collect()
+
+print("")
+print("[10/12] 构建 2033 预测特征：2023 驱动因子 + 2023 土地利用...")
+
+X_pred_2033, feature_names_pred_2033 = build_transition_feature_matrix(
+    factor_tifs=FACTOR_TIFS_2023_FOR_PRED,
+    initial_lulc=im2023,
+    valid_initial=valid2023,
+    mask_2d=mask_pred_2033,
+    r0=r0,
+    r1=r1,
+    c0=c0,
+    c1=c1,
+    rad_static=R_STATIC,
+    ref_ds=ds2023,
+    input_land_classes=input_land_classes_2033
+)
+
+if X_pred_2033.shape[1] != train_feature_count_2033:
+    raise ValueError("第二阶段训练特征和预测特征数量不一致。")
+
+print("")
+print("[11/12] 第二阶段 ANN 分批预测 2033 概率...")
+
+proba_2033 = predict_proba_in_chunks(
+    model=model_2033,
+    scaler=scaler_2033,
+    X=X_pred_2033,
+    n_output_classes=C_2033,
+    batch_size=PREDICT_BATCH_SIZE
+)
+
+del X_pred_2033
+gc.collect()
+
+print("")
+print("[12/12] 计算 2033 数量约束，执行 CA 分配并保存结果...")
+
+target_counts_2033, target_info_2033 = estimate_2033_target_counts_by_trend(
+    im2013=im2013,
+    im2023=im2023,
+    valid2013=valid2013,
+    valid2023=valid2023,
+    r0=r0,
+    r1=r1,
+    c0=c0,
+    c1=c1,
+    classes=classes_2033,
+    total_pred_cells=n_pred_2033,
+    trend_strength=TREND_STRENGTH_2033
+)
+
+print("")
+print("2033 目标数量约束：")
+for item in target_info_2033:
+    print(
+        "Class {} ({}/{}): 2013={}, 2023={}, delta={}, target2033={}".format(
+            item["Class"],
+            item["ClassName"],
+            item["ClassName_CN"],
+            item["Count2013"],
+            item["Count2023"],
+            item["Change2013_2023"],
+            item["FinalTarget2033"]
+        )
+    )
+
+save_target_counts_2033_csv(
+    out_csv=OUT_TARGET_2033_CSV,
+    target_info=target_info_2033
+)
+
+neigh_2033 = compute_ca_neighborhood_density(
+    base_map_full=im2023,
+    valid_full=valid2023,
+    mask_2d=mask_pred_2033,
+    r0=r0,
+    r1=r1,
+    c0=c0,
+    c1=c1,
+    classes=classes_2033,
+    rad_ca=R_CA
+)
+
+pred_labels_2033, score_2033 = allocate_by_ca(
+    proba_all=proba_2033,
+    neigh_all=neigh_2033,
+    classes=classes_2033,
+    target_counts=target_counts_2033,
+    alpha=ALPHA,
+    beta=BETA
+)
+
+del proba_2033, neigh_2033, score_2033
+gc.collect()
+
+pred_full_2033 = np.full(
+    im2023.shape,
+    fill_value=(nodata_2023 if nodata_2023 is not None else 0),
+    dtype=np.int32
+)
+
+win = pred_full_2033[r0:r1, c0:c1]
+win_flat = win.ravel()
+mask_flat = mask_pred_2033.ravel()
+win_flat[mask_flat] = pred_labels_2033
+pred_full_2033[r0:r1, c0:c1] = win_flat.reshape(win.shape)
+
+# Complete border cells from the nearest simulated class.
+# The 2023 map is used only to define the valid 2033 simulation domain.
+pred_full_2033 = complete_prediction_extent(
+    pred_full=pred_full_2033,
+    domain_full=im2023,
+    pred_nodata=nodata_2023,
+    domain_nodata=nodata_2023,
+    out_csv=OUT_AREA_CHECK_2033_CSV,
+    stage_name="2033 prediction"
+)
+
+save_as_gtiff(
+    template_ds=ds2023,
+    array2d=pred_full_2033,
+    out_path=OUT_TIF_2033,
+    nodata=nodata_2023,
+    dtype=gdal.GDT_Int16
+)
+
+# This table reports ANN-CA allocated cells; the separate extent-check table records border completion.
+save_prediction_2033_stats_csv(
+    out_csv=OUT_PRED_2033_STATS_CSV,
+    pred_labels=pred_labels_2033,
+    classes=classes_2033
+)
+
+save_parameter_table(OUT_PARAM_CSV)
+
+if spatial_result_2023 is not None:
+    with open(OUT_PARAM_CSV, "a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow([])
+        writer.writerow(["2023 spatial hold-out OA", spatial_result_2023["OA"]])
+        writer.writerow(["2023 spatial hold-out Kappa", spatial_result_2023["Kappa"]])
+        writer.writerow(["2023 spatial hold-out total blocks", spatial_result_2023["total_blocks"]])
+        writer.writerow(["2023 spatial hold-out train blocks", spatial_result_2023["train_blocks"]])
+        writer.writerow(["2023 spatial hold-out test blocks", spatial_result_2023["test_blocks"]])
+        writer.writerow(["2023 spatial hold-out train samples raw", spatial_result_2023["train_samples_raw"]])
+        writer.writerow(["2023 spatial hold-out train samples balanced", spatial_result_2023["train_samples_balanced"]])
+        writer.writerow(["2023 spatial hold-out test samples", spatial_result_2023["test_samples"]])
+
+ds2003 = None
+ds2013 = None
+ds2023 = None
+
+print("")
+print("=" * 100)
+print("全部完成：")
+print("1）2023 预测图: {}".format(OUT_TIF_2023))
+print("2）2023 精度报告: {}".format(OUT_REPORT_2023_CSV))
+print("3）2033 预测图: {}".format(OUT_TIF_2033))
+print("4）2033 类别统计: {}".format(OUT_PRED_2033_STATS_CSV))
+print("5）空间留出验证: {}".format(OUT_SPATIAL_HOLDOUT_CSV))
+print("Note: observed 2023 class totals are used only for evaluation, not for constraining the 2023 simulation.")
+print("Note: pretrained model weights, fitted scalers, and processed study-area rasters are not exported.")
+print("2033 has no observed reference map; therefore, 2033 OA and Kappa are not calculated.")
+print("=" * 100)
